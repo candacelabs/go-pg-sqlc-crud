@@ -1,162 +1,236 @@
+// Package crud turns PostgreSQL CREATE TABLE statements into sqlc queries.
 package crud
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
-	"text/template"
 )
 
-type AST struct {
-	Version int       `json:"version"`
-	Stmts   []ASTNode `json:"stmts"`
+// Options restricts one table's write and list projections.
+type Options struct {
+	Name       string
+	UpdateOnly string
+	OmitList   string
 }
 
-type ASTNode struct {
-	Stmt         StmtContent `json:"stmt"`
-	StmtLen      int         `json:"stmt_len,omitempty"`
-	StmtLocation int         `json:"stmt_location,omitempty"`
-}
-
-type StmtContent struct {
-	CreateStmt *CreateTableStmt `json:"CreateStmt,omitempty"`
-}
-
-type CreateTableStmt struct {
-	Relation struct {
-		Schemaname     string `json:"schemaname"`
-		Relname        string `json:"relname"`
-		Inh            bool   `json:"inh"`
-		Relpersistence string `json:"relpersistence"`
-		Location       int    `json:"location"`
-	} `json:"relation"`
-	TableElts []TableElt `json:"tableElts"`
-}
-
-type TableElt struct {
-	ColumnDef *struct {
-		Colname  string `json:"colname"`
-		TypeName struct {
-			Names []struct {
-				String struct {
-					Str string `json:"sval"`
-				} `json:"String"`
-			} `json:"names"`
-		} `json:"typeName"`
-	} `json:"ColumnDef,omitempty"`
-}
-
-type TableInfo struct {
-	Schema  string
-	Name    string
-	Columns []string
-}
-
-func GenerateCRUD(tree string) (string, error) {
-	var ast AST
-	if err := json.Unmarshal([]byte(tree), &ast); err != nil {
-		return "", fmt.Errorf("failed to parse AST: %v", err)
+type constraint struct {
+	Type string `json:"contype"`
+	Keys []struct {
+		String struct {
+			Value string `json:"sval"`
+		}
 	}
+}
 
-	tables := make([]TableInfo, 0)
-	for _, node := range ast.Stmts {
-		if node.Stmt.CreateStmt == nil {
-			continue
-		}
-
-		table := TableInfo{
-			Schema:  node.Stmt.CreateStmt.Relation.Schemaname,
-			Name:    node.Stmt.CreateStmt.Relation.Relname,
-			Columns: make([]string, 0),
-		}
-
-		for _, elt := range node.Stmt.CreateStmt.TableElts {
-			if elt.ColumnDef != nil {
-				table.Columns = append(table.Columns, elt.ColumnDef.Colname)
+type column struct {
+	Name string `json:"colname"`
+	Type struct {
+		Names []struct {
+			String struct {
+				Value string `json:"sval"`
 			}
 		}
+	} `json:"typeName"`
+	Constraints []struct{ Constraint constraint }
+}
 
-		tables = append(tables, table)
+type createTable struct {
+	Relation struct {
+		Schema string `json:"schemaname"`
+		Name   string `json:"relname"`
 	}
-
-	var result bytes.Buffer
-
-	funcMap := template.FuncMap{
-		"title": strings.Title,
-		"add": func(a, b int) int {
-			return a + b
-		},
+	TableElts []struct {
+		ColumnDef  *column
+		Constraint *constraint
 	}
-	tmpl := template.Must(template.New("crud").Funcs(funcMap).Parse(`
-  -- {{ .Schema }}.{{ .Name }} CRUD Operations
-  
-  -- name: Get{{ .Name | title }}ByID :one
-  SELECT {{ range $i, $c := .Columns }}{{ if $i }}, {{ end }}{{ $c }}{{ end }}
-  FROM {{ .Schema }}.{{ .Name }}
-  WHERE id = $1;
-  
-  -- name: List{{ .Name | title }}s :many
-  SELECT {{ range $i, $c := .Columns }}{{ if $i }}, {{ end }}{{ $c }}{{ end }}
-  FROM {{ .Schema }}.{{ .Name }}
-  ORDER BY created_at DESC
-  LIMIT $1 OFFSET $2;
-  
-  -- name: Create{{ .Name | title }} :one
-  INSERT INTO {{ .Schema }}.{{ .Name }} (
-	{{- range $i, $c := .Columns }}
-	{{- if ne $c "id" }}
-	{{- if ne $c "created_at" }}
-	{{- if ne $c "updated_at" }}
-	{{ $c }},
-	{{- end }}
-	{{- end }}
-	{{- end }}
-	{{- end }}
-  )
-  VALUES (
-	{{- $count := 1 }}
-	{{- range $i, $c := .Columns }}
-	{{- if ne $c "id" }}
-	{{- if ne $c "created_at" }}
-	{{- if ne $c "updated_at" }}
-	${{ $count }},
-	{{- $count = add $count 1 }}
-	{{- end }}
-	{{- end }}
-	{{- end }}
-	{{- end }}
-  )
-  RETURNING {{ range $i, $c := .Columns }}{{ if $i }}, {{ end }}{{ $c }}{{ end }};
-  
-  -- name: Update{{ .Name | title }} :one
-  UPDATE {{ .Schema }}.{{ .Name }}
-  SET
-	{{- range $i, $c := .Columns }}
-	{{- if ne $c "id" }}
-	{{- if ne $c "created_at" }}
-	{{ $c }} = ${{ add $i 1 }},
-	{{- end }}
-	{{- end }}
-	{{- end }}
-	updated_at = now()
-  WHERE id = $1
-  RETURNING {{ range $i, $c := .Columns }}{{ if $i }}, {{ end }}{{ $c }}{{ end }};
-  
-  -- name: Delete{{ .Name | title }} :exec
-  DELETE FROM {{ .Schema }}.{{ .Name }}
-  WHERE id = $1;
-  `))
+}
 
-	for _, table := range tables {
-		if result.Len() > 0 {
-			result.WriteString("\n\n")
-		}
+type table struct {
+	name, key, relation           string
+	fields, insert, mutable, list []string
+}
 
-		if err := tmpl.Execute(&result, table); err != nil {
-			return "", fmt.Errorf("failed to execute template for table %s: %v", table.Name, err)
+var identifier = regexp.MustCompile("^[a-z_][a-z0-9_]*$")
+var queryName = regexp.MustCompile("^[A-Z][a-zA-Z0-9]*$")
+
+// GenerateCRUD accepts the JSON produced by pg_query_go.ParseToJSON.
+func GenerateCRUD(tree string) (string, error) { return Options{}.Generate(tree) }
+
+// Generate reads only CREATE TABLE statements, in source order.
+func (options Options) Generate(tree string) (string, error) {
+	var ast struct {
+		Stmts []struct {
+			Stmt struct{ CreateStmt *createTable }
 		}
 	}
+	if err := json.Unmarshal([]byte(tree), &ast); err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	seen := map[string]bool{}
+	for _, stmt := range ast.Stmts {
+		create := stmt.Stmt.CreateStmt
+		if create == nil {
+			continue
+		}
+		t, err := options.describe(create)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", create.Relation.Name, err)
+		}
+		if seen[t.name] {
+			return "", fmt.Errorf("duplicate query name %q", t.name)
+		}
+		seen[t.name] = true
+		if out.Len() == 0 {
+			out.WriteString("-- Code generated by go-pg-sqlc-crud. DO NOT EDIT.\n")
+		}
+		t.write(&out)
+	}
+	if out.Len() == 0 {
+		return "", fmt.Errorf("expected a CREATE TABLE statement")
+	}
+	return out.String(), nil
+}
 
-	return result.String(), nil
+func (c column) has(kind string) bool {
+	for _, v := range c.Constraints {
+		if v.Constraint.Type == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func (c column) automatic() bool {
+	for _, n := range c.Type.Names {
+		if slices.Contains([]string{"serial", "bigserial", "smallserial", "serial2", "serial4", "serial8"}, n.String.Value) {
+			return true
+		}
+	}
+	return c.has("CONSTR_IDENTITY") || c.has("CONSTR_GENERATED")
+}
+
+func (options Options) describe(create *createTable) (table, error) {
+	t := table{name: options.Name, relation: create.Relation.Name}
+	if !identifier.MatchString(t.relation) {
+		return t, fmt.Errorf("unsupported table name")
+	}
+	if t.name == "" {
+		for _, part := range strings.Split(strings.TrimSuffix(t.relation, "s"), "_") {
+			if part != "" {
+				t.name += strings.ToUpper(part[:1]) + part[1:]
+			}
+		}
+	}
+	if !queryName.MatchString(t.name) {
+		return t, fmt.Errorf("invalid query name %q", t.name)
+	}
+	if schema := create.Relation.Schema; schema != "" {
+		if !identifier.MatchString(schema) {
+			return t, fmt.Errorf("unsupported schema name")
+		}
+		t.relation = schema + "." + t.relation
+	}
+	var keys []string
+	for _, elt := range create.TableElts {
+		if c := elt.Constraint; c != nil && c.Type == "CONSTR_PRIMARY" {
+			for _, k := range c.Keys {
+				keys = append(keys, k.String.Value)
+			}
+		}
+		if c := elt.ColumnDef; c != nil {
+			if !identifier.MatchString(c.Name) {
+				return t, fmt.Errorf("unsupported column %q", c.Name)
+			}
+			t.fields = append(t.fields, c.Name)
+			if c.has("CONSTR_PRIMARY") {
+				keys = append(keys, c.Name)
+			}
+		}
+	}
+	if len(keys) != 1 || !slices.Contains(t.fields, keys[0]) {
+		return t, fmt.Errorf("expected one primary key column in CREATE TABLE")
+	}
+	t.key = keys[0]
+	err := t.project(create, options)
+	return t, err
+}
+
+func (t *table) project(create *createTable, options Options) error {
+	update, omit := strings.Split(options.UpdateOnly, ","), strings.Split(options.OmitList, ",")
+	for _, name := range slices.Concat(update, omit) {
+		if name != "" && !slices.Contains(t.fields, name) {
+			return fmt.Errorf("unknown column %q", name)
+		}
+	}
+	if slices.Contains(omit, t.key) || slices.Contains(omit, "created_at") {
+		return fmt.Errorf("cannot omit a list ordering column")
+	}
+	for _, elt := range create.TableElts {
+		c := elt.ColumnDef
+		if c == nil {
+			continue
+		}
+		if !slices.Contains(omit, c.Name) {
+			t.list = append(t.list, c.Name)
+		}
+		selected := slices.Contains(update, c.Name)
+		if c.automatic() || c.Name == "created_at" || c.Name == "updated_at" || c.Name == t.key && c.has("CONSTR_DEFAULT") {
+			if selected {
+				return fmt.Errorf("cannot update managed column %q", c.Name)
+			}
+			continue
+		}
+		if selected && (c.Name == t.key || !c.has("CONSTR_DEFAULT")) {
+			return fmt.Errorf("update-only column %q requires a default and cannot be the key", c.Name)
+		}
+		if !selected {
+			t.insert = append(t.insert, c.Name)
+		}
+		if c.Name != t.key && (options.UpdateOnly == "" || selected) {
+			t.mutable = append(t.mutable, c.Name)
+		}
+	}
+	if len(t.mutable) == 0 {
+		return fmt.Errorf("no mutable columns")
+	}
+	return nil
+}
+
+func join(names []string) string { return strings.Join(names, ", ") }
+
+func (t table) write(out *strings.Builder) {
+	order := []string{t.key}
+	if slices.Contains(t.fields, "created_at") && t.key != "created_at" {
+		order = append([]string{"created_at"}, order...)
+	}
+	assignments := make([]string, len(t.mutable))
+	for i, name := range t.mutable {
+		assignments[i] = fmt.Sprintf("%s = $%d", name, i+2)
+	}
+	updated := append([]string{t.key}, t.mutable...)
+	if slices.Contains(t.fields, "updated_at") {
+		assignments = append(assignments, "updated_at = now()")
+		updated = append(updated, "updated_at")
+	}
+	values := make([]string, len(t.insert))
+	for i := range values {
+		values[i] = fmt.Sprintf("$%d", i+1)
+	}
+	insert := "DEFAULT VALUES"
+	if len(values) > 0 {
+		insert = fmt.Sprintf("(%s)\nVALUES (%s)", join(t.insert), join(values))
+	}
+	created := []string{t.key}
+	if len(order) > 1 {
+		created = append(created, "created_at")
+	}
+	fmt.Fprintf(out, "\n-- name: Create%s :one\nINSERT INTO %s %s\nRETURNING %s;\n", t.name, t.relation, insert, join(created))
+	fmt.Fprintf(out, "\n-- name: Get%s :one\nSELECT * FROM %s WHERE %s = $1;\n", t.name, t.relation, t.key)
+	fmt.Fprintf(out, "\n-- name: List%ss :many\n-- order: %s desc\nSELECT %s\nFROM %s\nORDER BY %s DESC;\n", t.name, join(order), join(t.list), t.relation, strings.Join(order, " DESC, "))
+	fmt.Fprintf(out, "\n-- name: Update%s :one\nUPDATE %s SET %s\nWHERE %s = $1\nRETURNING %s;\n", t.name, t.relation, join(assignments), t.key, join(updated))
+	fmt.Fprintf(out, "\n-- name: Delete%s :one\nDELETE FROM %s WHERE %s = $1 RETURNING %s;\n", t.name, t.relation, t.key, t.key)
 }
