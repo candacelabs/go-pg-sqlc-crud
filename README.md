@@ -1,60 +1,30 @@
 # go-pg-sqlc-crud
 
-A CLI tool to generate [SQLC](https://sqlc.dev/)-compatible CRUD operations from PostgreSQL schemas.
+Generate sqlc queries from PostgreSQL CREATE TABLE statements. The generator
+uses pg_query_go to read the PostgreSQL syntax tree. It never opens a database.
 
-## Built With
-
-Standing on the shoulders of giants - most of the code was written with the assistance of Claude 3.5 Sonnet. This tool is made possible by these excellent projects:
-
-### Core Dependencies
-
-- [sqlc](https://github.com/sqlc-dev/sqlc) - The SQL compiler that makes this useful
-- [pg_query_go](https://github.com/pganalyze/pg_query_go) - PostgreSQL parser from pganalyze
-- [Go 1.23](https://go.dev/) - The Go programming language
-
-### Development Tools
-
-- [Claude 3.5 Sonnet](https://www.anthropic.com/claude) - Primary coding assistant
-- [VSCode](https://code.visualstudio.com/) - Code editor
-- [continue.dev](https://continue.dev/) - AI coding assistant
-
-Special thanks to all the teams and contributors behind these tools.
-
-## Installation
-
-```bash
-go install github.com/kaashmonee/go-pg-sqlc-crud@latest
+```sh
+go install github.com/candacelabs/go-pg-sqlc-crud@latest
+go-pg-sqlc-crud generate -schema schema.sql -output generated/schema.crud.sql -update-only resolved -omit-list evidence
 ```
 
-## Usage
+The example generates CreateTicket, GetTicket, ListTickets, UpdateTicket and
+DeleteTicket. Give the output file to sqlc as a query input.
 
-```bash
-go-pg-sqlc-crud generate -schema ./schema.sql -output ./generated/schema.crud.sql
-```
+## Options
 
-## Flags
+- `-name Ticket` sets the singular Go query name for one table. By default the
+  generator converts snake case to Pascal case and drops a trailing s.
+- `-update-only resolved` reserves the named columns for updates. Each must
+  have a default. Other fields stay immutable after creation. Without this
+  option, updates set all writable fields except the primary key.
+- `-omit-list evidence` leaves large fields out of summaries. Get still returns
+  the full row. Both column options take comma-separated names.
 
-- `-schema`: Path to the PostgreSQL schema dump file (required)
-- `-output`: Path where the generated CRUD file should be written (required)
+Use unquoted, lowercase identifiers and one primary key column declared inside
+each CREATE TABLE. Serial, identity, generated and defaulted key values come
+from PostgreSQL. If present, created_at and updated_at need database defaults.
+Update refreshes updated_at. Lists sort newest first by created_at and then by
+key, or by key alone when there is no creation timestamp.
 
-## Example
-
-```bash
-# Generate CRUD operations from a schema file
-go-pg-sqlc-crud generate -schema ./schema.sql -output ./generated/crud.sql
-```
-
-## How It Works
-
-1. Takes a PostgreSQL schema dump as input
-2. Uses pg_query_go to parse the schema into an AST
-3. Generates SQLC-compatible CRUD queries
-4. Writes the queries to the specified output file
-
-## License
-
-MIT License - see the LICENSE file for details.
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
+Run `go test ./...` to check the example and invalid projections.
